@@ -99,7 +99,6 @@ on:
 
 env:
   TZ: Etc/UTC
-  ROOTFS_SCRIPT: compile-kernel/tools/script/docker/build_armbian_rootfs_file.sh
   NEO_DTB: meson-gxbb-minix-neo-u1.dtb
   NEO_DTB_PATH: /dtb/amlogic/meson-gxbb-minix-neo-u1.dtb
   BLKDEVPARTS: "mmcblk2:4M(bootloader),64M@36M(reserved),520M@108M(stage),8M@628M(env),8M@636M(env2),-@644M(rootfs)"
@@ -321,11 +320,14 @@ jobs:
         id: clean
         if: ${{ steps.compile.outputs.status == 'success' && !cancelled() }}
         run: |
-          chmod +x ${ROOTFS_SCRIPT}
-          ${ROOTFS_SCRIPT} -v ${{ inputs.set_release }} -s true -c true -k true -p arm64
+          # compile.sh sudah meninggalkan artefak di build/output/images.
+          # Skrip bantu ophub (compile-kernel/...) TIDAK ada di repo ini, jadi
+          # jangan dipanggil: bersihkan sisa build dengan cara biasa.
+          df -hT ${PWD}
+          ls -lh build/output/images/ || { echo "::error::build/output/images kosong"; exit 1; }
 
           cd build/
-          rm -rf $(ls . | grep -v "^output$" | xargs) 2>/dev/null
+          rm -rf $(ls . | grep -v "^output$" | xargs) 2>/dev/null || true
 
           df -hT ${PWD}
           echo "build_tag=Armbian_NEOU1_${{ inputs.set_release }}_arm64_$(date +%Y.%m)" >> ${GITHUB_ENV}
