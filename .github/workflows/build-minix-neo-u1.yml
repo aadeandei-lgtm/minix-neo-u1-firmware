@@ -404,7 +404,7 @@ jobs:
                 # (5) installer eMMC + catatan
                 sudo cp "${{ github.workspace }}/scripts/install-emmc-gxbb.py" "$MNT/install-emmc-gxbb.py"
                 sudo cp "${{ github.workspace }}/docs/NEO-U1-README.txt" "$MNT/NEO-U1-README.txt"
-                echo "--- uEnv.txt ---"; cat "$MNT/uEnv.txt" | head -5
+                echo "--- uEnv.txt ---"; sudo cat "$MNT/uEnv.txt" | head -5
                 sudo umount "$MNT"; rmdir "$MNT"
                 BOOT_DONE=$((BOOT_DONE+1))
                 ;;
@@ -415,7 +415,7 @@ jobs:
                   # netplan DHCP match-all yang ditulis ulang oleh fase rebuild
                   sudo rm -f "$MNT"/etc/netplan/10-dhcp-all-interfaces.yaml "$MNT"/etc/netplan/10-dhcp-*.yaml
                   echo "--- netplan ---"; ls -l "$MNT/etc/netplan"
-                  echo "--- static ip ---"; cat "$MNT/etc/netplan/00-static-ip.yaml"
+                  echo "--- static ip ---"; sudo cat "$MNT/etc/netplan/00-static-ip.yaml"
                   sudo umount "$MNT"; rmdir "$MNT"
                 fi
                 ;;
