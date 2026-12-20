@@ -1,0 +1,511 @@
+#==========================================================================
+# Armbian firmware — Minix NEO U1 (Amlogic S905 / GXBB)
+#
+# Alur (sama dengan build HG680 yang sudah terbukti, disesuaikan untuk GXBB):
+#   1. Compile image dasar arm64 dari armbian/build (BOARD=odroidn2)
+#   2. Rebuild image itu untuk board ophub "s905" (GXBB)
+#   3. Patch hasil rebuild khusus NEO U1:
+#        - hapus u-boot.ext    (chainload mainline u-boot HANG di BL2 2016)
+#        - FDT -> meson-gxbb-minix-neo-u1.dtb (uEnv.txt + extlinux.conf)
+#        - tambah blkdevparts= (partisi eMMC tanpa menyentuh sektor 0)
+#        - buang netplan DHCP match-all; pastikan IP statis ada
+#        - salin installer eMMC GXBB ke partisi boot
+#   4. Verifikasi isi image — gagal = tidak di-upload
+#
+# Kenapa tidak pakai armbian-install: GXBB menaruh BL2/FIP/BL33 sejak sektor
+# 0 eMMC, jadi MBR/GPT menimpa bootloader -> brick. Lihat docs/GXBB-EMMC.md
+#==========================================================================
+
+name: Build Armbian for Minix NEO U1
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      set_release:
+        description: "Select OS Release."
+        required: false
+        default: "trixie"
+        type: choice
+        options:
+          - trixie
+          - bookworm
+          - noble
+      armbian_kernel:
+        description: "Select kernel version."
+        required: false
+        default: "6.12.y"
+        type: choice
+        options:
+          - 6.12.y
+          - 6.6.y
+          - 6.1.y
+      kernel_usage:
+        description: "Set the tags of the stable kernel."
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - flippy
+          - beta
+      armbian_fstype:
+        description: "Select armbian rootfs type."
+        required: false
+        default: "ext4"
+        type: choice
+        options:
+          - ext4
+      build_minimal:
+        description: "yes = hemat ROM (buang 58 paket non-esensial). no = paket penuh."
+        required: false
+        default: "yes"
+        type: choice
+        options:
+          - "yes"
+          - "no"
+      extra_packages:
+        description: "Paket tambahan dipisah spasi. Dipasang di hook customize-image.sh."
+        required: false
+        default: ""
+      static_ip:
+        description: "IP statis box (CIDR)."
+        required: false
+        default: "192.168.4.177/24"
+      gateway_ip:
+        description: "Gateway / DNS box."
+        required: false
+        default: "192.168.4.1"
+      install_tailscale:
+        description: "yes = tambah repo resmi Tailscale + pasang paket tailscale."
+        required: false
+        default: "no"
+        type: choice
+        options:
+          - "no"
+          - "yes"
+      builder_name:
+        description: "Set Armbian builder signature."
+        required: false
+        default: "ophub"
+        type: choice
+        options:
+          - ophub
+          - angel
+      config_board:
+        description: "Board dasar untuk compile armbian/build (bukan target; target = s905)."
+        required: false
+        default: "odroidn2"
+
+env:
+  TZ: Etc/UTC
+  ROOTFS_SCRIPT: compile-kernel/tools/script/docker/build_armbian_rootfs_file.sh
+  NEO_DTB: meson-gxbb-minix-neo-u1.dtb
+  NEO_DTB_PATH: /dtb/amlogic/meson-gxbb-minix-neo-u1.dtb
+  BLKDEVPARTS: "mmcblk2:4M(bootloader),64M@36M(reserved),520M@108M(stage),8M@628M(env),8M@636M(env2),-@644M(rootfs)"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    if: ${{ github.event.repository.owner.id == github.event.sender.id }}
+    permissions:
+      contents: write
+
+    name: build-neo-u1-s905-${{ inputs.set_release }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Initialize the build environment
+        id: init
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          docker rmi -f $(docker images -q) 2>/dev/null || true
+          [[ -n "${AGENT_TOOLSDIRECTORY}" ]] && sudo rm -rf "${AGENT_TOOLSDIRECTORY}"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android 2>/dev/null
+          sudo swapoff -a
+          sudo rm -f /swapfile /mnt/swapfile
+          sudo apt-get -y update
+          sudo apt-get -y purge azure-cli ghc* zulu* llvm* firefox google* dotnet* powershell openjdk* mongodb* moby* || true
+          sudo apt-get -y install $(curl -fsSL https://ophub.org/ubuntu2404-build-armbian-depends)
+          sudo systemctl daemon-reload
+          sudo apt-get -y autoremove --purge
+          sudo apt-get clean
+          sudo sed -i '/NVM_DIR/d;/skel/d' /root/{.bashrc,.profile}
+          sudo rm -rf ~/{.cargo,.dotnet,.rustup}
+          sudo timedatectl set-timezone "${TZ:-Etc/UTC}"
+          sudo ntpdate ntp.ubuntu.com 0.pool.ntp.org || true
+          sudo timedatectl set-ntp true
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Create virtual disk for extended storage
+        id: disk
+        run: |
+          root_avail=$(df --block-size=1G / | tail -1 | awk '{print $4}')
+          root_size=$(( root_avail - 4 ))
+          [[ "${root_size}" -gt 0 ]] || { echo "Error: Insufficient space on /: ${root_avail}G available"; exit 1; }
+
+          sudo truncate -s "${root_size}G" /root.img
+          build_dev=$(sudo losetup --find --show /root.img)
+          echo "Using /: ${root_size}G"
+
+          sudo mkfs.xfs -f -i sparse=0 -b size=4096 "${build_dev}"
+          sudo mkdir -p /builder
+          sudo mount "${build_dev}" /builder
+          sudo chown -R runner:runner /builder
+          df -Th
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Download Armbian source code
+        id: down
+        working-directory: /builder
+        if: ${{ steps.init.outputs.status == 'success' && !cancelled() }}
+        run: |
+          df -hT ${PWD}
+          git clone -q --single-branch --depth=1 --branch=main https://github.com/armbian/build.git build
+          ln -sf /builder/build ${{ github.workspace }}/build
+          ln -sf /builder/build /home/runner/work/_actions/ophub/amlogic-s9xxx-armbian/main/build
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Add customization via userpatches customize-image.sh
+        id: patches
+        working-directory: /builder/build
+        if: ${{ steps.down.outputs.status == 'success' && !cancelled() }}
+        run: |
+          EXTRA="${{ inputs.extra_packages }}"
+          STATIC_IP="${{ inputs.static_ip }}"
+          GATEWAY="${{ inputs.gateway_ip }}"
+          INSTALL_TS="${{ inputs.install_tailscale }}"
+          mkdir -p userpatches
+
+          # Template ditulis dengan heredoc TERKUTIP (<<'CUSTOM_EOF') supaya tidak
+          # ada ekspansi shell saat ditulis; nilai input masuk lewat sed placeholder.
+          cat > userpatches/customize-image.sh.tmpl <<'CUSTOM_EOF'
+          #!/bin/bash
+          # Hook kustomisasi image - dijalankan di chroot rootfs saat build.
+          # $1=RELEASE $2=LINUXFAMILY $3=BOARD $4=BUILD_DESKTOP $5=VARIANT $6=BUILD_MINIMAL
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+
+          INSTALL_TS="__INSTALL_TS__"
+
+          # --- IP statis via netplan (renderer NetworkManager, backend default Armbian) ---
+          mkdir -p /etc/netplan
+          cat > /etc/netplan/00-static-ip.yaml <<NETPLAN
+          network:
+            version: 2
+            renderer: NetworkManager
+            ethernets:
+              eth0:
+                dhcp4: no
+                dhcp6: no
+                addresses:
+                  - __STATIC_IP__
+                routes:
+                  - to: 0.0.0.0/0
+                    via: __GATEWAY__
+                nameservers:
+                  addresses:
+                    - 9.9.9.9
+                    - 9.9.9.10
+          NETPLAN
+          chmod 600 /etc/netplan/00-static-ip.yaml
+
+          # --- Buang netplan match-all / DHCP dari extensi networkd ---
+          rm -f /etc/netplan/10-dhcp-all-interfaces.yaml /etc/netplan/10-dhcp-*.yaml /etc/netplan/20-dhcp*.yaml
+
+          # --- zram + ramlog aktif sejak boot (unit mana yang ada di image) ---
+          mkdir -p /etc/systemd/system/multi-user.target.wants \
+                   /etc/systemd/system/sysinit.target.wants
+          for u in armbian-zram-config armbian-ramlog; do
+            if [ -f "/usr/lib/systemd/system/${u}.service" ]; then
+              ln -sf "/usr/lib/systemd/system/${u}.service" \
+                     "/etc/systemd/system/sysinit.target.wants/${u}.service"
+            fi
+          done
+          if [ -f /lib/systemd/system/zramswap.service ]; then
+            ln -sf /lib/systemd/system/zramswap.service \
+                   /etc/systemd/system/multi-user.target.wants/zramswap.service
+          fi
+          # swappiness tinggi: zram = RAM terkompresi (bukan disk)
+          [ -f /etc/sysctl.d/99-armbian-zram.conf ] || echo 'vm.swappiness=100' > /etc/sysctl.d/99-armbian-zram.conf
+
+          # --- wpa_supplicant mati (NEO U1 pakai kabel) ---
+          rm -f /etc/systemd/system/multi-user.target.wants/wpa_supplicant.service \
+                /lib/systemd/system/multi-user.target.wants/wpa_supplicant.service
+
+          # --- Tailscale: repo resmi + keyring (dikendalikan input install_tailscale) ---
+          if [ "${INSTALL_TS}" = "yes" ]; then
+            # shellcheck disable=SC1091
+            . /etc/os-release
+            case "${ID:-debian}" in
+              ubuntu) TS_VENDOR=ubuntu ;;
+              *)      TS_VENDOR=debian ;;
+            esac
+            TS_CODENAME="${VERSION_CODENAME:-}"
+            TS_BASE="https://pkgs.tailscale.com/stable/${TS_VENDOR}"
+            ts_fetch() {
+              if command -v curl >/dev/null 2>&1; then
+                curl -fsSL --retry 3 --max-time 60 "$1" -o "$2"
+              elif command -v wget >/dev/null 2>&1; then
+                wget -qO "$2" --tries=3 --timeout=60 "$1"
+              else
+                return 1
+              fi
+            }
+            if [ -n "${TS_CODENAME}" ] &&
+               ts_fetch "${TS_BASE}/${TS_CODENAME}.noarmor.gpg" /usr/share/keyrings/tailscale-archive-keyring.gpg &&
+               ts_fetch "${TS_BASE}/${TS_CODENAME}.tailscale-keyring.list" /etc/apt/sources.list.d/tailscale.list; then
+              echo "[customize] repo Tailscale ditambahkan: ${TS_VENDOR}/${TS_CODENAME}"
+            else
+              echo "[customize] PERINGATAN: repo Tailscale gagal dipasang (codename=${TS_CODENAME:-?}) - lanjut tanpa tailscale"
+              rm -f /etc/apt/sources.list.d/tailscale.list
+            fi
+          fi
+
+          # --- extra packages (+ tailscale bila repo-nya berhasil ditambahkan) ---
+          apt-get update || true
+          PKGS="__EXTRA__"
+          if [ -f /etc/apt/sources.list.d/tailscale.list ]; then
+            PKGS="${PKGS} tailscale"
+          fi
+          if [ -n "$(echo ${PKGS} | tr -d ' ')" ]; then
+            echo "[customize] Installing packages: ${PKGS}"
+            apt-get install -y --no-install-recommends ${PKGS} || true
+          fi
+          apt-get clean || true
+          rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+          exit 0
+          CUSTOM_EOF
+
+          sed -e "s|__STATIC_IP__|${STATIC_IP}|g" \
+              -e "s|__GATEWAY__|${GATEWAY}|g" \
+              -e "s|__EXTRA__|${EXTRA}|g" \
+              -e "s|__INSTALL_TS__|${INSTALL_TS}|g" \
+              userpatches/customize-image.sh.tmpl > userpatches/customize-image.sh
+          rm -f userpatches/customize-image.sh.tmpl
+          chmod +x userpatches/customize-image.sh
+          echo "extra packages: [${EXTRA}] | static ip: [${STATIC_IP}] via [${GATEWAY}] | tailscale: [${INSTALL_TS}]"
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Compile Armbian [ ${{ inputs.set_release }} ]
+        id: compile
+        working-directory: /builder
+        if: ${{ steps.down.outputs.status == 'success' && !cancelled() }}
+        run: |
+          # QEMU emulation for ARM cross-compile.
+          # Fix segfault emulasi arm64 di kernel runner baru (bug QEMU-user + binfmt tanpa 'F').
+          sudo sysctl -w kernel.randomize_va_space=0
+          docker run --rm --privileged tonistiigi/binfmt:qemu-v9.2.0 --install arm64 || \
+            docker run --rm --privileged multiarch/qemu-user-static --reset -p yes -c yes || true
+          if ! grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null; then
+            echo "::warning::flag F belum ada di binfmt qemu-aarch64 - paksa reset"
+            docker run --rm --privileged multiarch/qemu-user-static --reset -p yes -c yes || true
+          fi
+          echo "--- binfmt qemu-aarch64 ---"
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null || echo "qemu-aarch64 tidak terdaftar"
+
+          config_board="${{ inputs.config_board }}"
+          [[ -z "${config_board}" ]] && config_board="odroidn2"
+
+          cd build/
+          ./compile.sh RELEASE=${{ inputs.set_release }} BOARD=${config_board} BRANCH=current BUILD_MINIMAL=${{ inputs.build_minimal }} \
+                       BUILD_ONLY=default HOST=armbian BUILD_DESKTOP=no EXPERT=yes KERNEL_CONFIGURE=no \
+                       COMPRESS_OUTPUTIMAGE="sha" SHARE_LOG=yes
+
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Organize output files and reclaim disk space
+        id: clean
+        if: ${{ steps.compile.outputs.status == 'success' && !cancelled() }}
+        run: |
+          chmod +x ${ROOTFS_SCRIPT}
+          ${ROOTFS_SCRIPT} -v ${{ inputs.set_release }} -s true -c true -k true -p arm64
+
+          cd build/
+          rm -rf $(ls . | grep -v "^output$" | xargs) 2>/dev/null
+
+          df -hT ${PWD}
+          echo "build_tag=Armbian_NEOU1_${{ inputs.set_release }}_arm64_$(date +%Y.%m)" >> ${GITHUB_ENV}
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Upload base image to Release
+        uses: ophub/upload-to-releases@main
+        if: ${{ steps.clean.outputs.status == 'success' && !cancelled() }}
+        with:
+          tag: ${{ env.build_tag }}
+          artifacts: build/output/images/*
+          allow_updates: true
+          remove_artifacts: false
+          replaces_artifacts: true
+          make_latest: true
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Rebuild Armbian for S905 (GXBB)
+        uses: ophub/amlogic-s9xxx-armbian@main
+        if: ${{ steps.clean.outputs.status == 'success' && !cancelled() }}
+        with:
+          build_target: armbian
+          armbian_path: build/output/images/*.img.gz
+          armbian_board: s905
+          armbian_kernel: ${{ inputs.armbian_kernel }}
+          auto_kernel: true
+          kernel_repo: ophub/kernel
+          kernel_usage: ${{ inputs.kernel_usage }}
+          armbian_fstype: ${{ inputs.armbian_fstype }}
+          builder_name: ${{ inputs.builder_name }}
+
+      - name: Patch image for Minix NEO U1
+        id: u1patch
+        if: ${{ env.PACKAGED_STATUS == 'success' && !cancelled() }}
+        run: |
+          # Target: image hasil rebuild untuk board s905 (bukan image trunk).
+          IMG=$(ls build/output/images/Armbian_*_s905_*.img.gz 2>/dev/null | head -1)
+          [[ -z "$IMG" ]] && IMG=$(ls ${PACKAGED_OUTPUTPATH}/Armbian_*_s905_*.img.gz 2>/dev/null | head -1)
+          if [[ -z "$IMG" ]]; then
+            echo "::error::image hasil rebuild (s905) tidak ditemukan"
+            exit 1
+          fi
+          echo "Patching [ $IMG ] ..."
+          zcat "$IMG" > /tmp/u1.img
+          LOOP=$(sudo losetup -fP --show /tmp/u1.img)
+          echo "loop: $LOOP"
+          BOOT_DONE=0
+          for p in ${LOOP}p*; do
+            T=$(sudo blkid -o value -s TYPE "$p" 2>/dev/null || true)
+            case "$T" in
+              vfat)
+                MNT=$(mktemp -d)
+                sudo mount "$p" "$MNT"
+                # (1) chainload mainline u-boot HANG di BL2 2016 -> buang
+                sudo rm -f "$MNT/u-boot.ext" "$MNT/u-boot.emmc"
+                # (2) DTB NEO U1
+                if [[ ! -f "$MNT/dtb/amlogic/${NEO_DTB}" ]]; then
+                  echo "::error::DTB ${NEO_DTB} tidak ada di partisi boot"
+                  sudo umount "$MNT"; rmdir "$MNT"; exit 1
+                fi
+                sudo sed -i "s|^FDT=.*|FDT=${NEO_DTB_PATH}|" "$MNT/uEnv.txt"
+                grep -q "^FDT=${NEO_DTB_PATH}$" "$MNT/uEnv.txt" || { echo "::error::FDT uEnv.txt gagal"; exit 1; }
+                # (3) blkdevparts (partisi eMMC tanpa MBR)
+                if ! grep -q 'blkdevparts=' "$MNT/uEnv.txt"; then
+                  sudo sed -i "s|^APPEND=\(.*\)$|APPEND=\1 blkdevparts=${BLKDEVPARTS}|" "$MNT/uEnv.txt"
+                fi
+                # (4) extlinux.conf (jalur mainline u-boot)
+                if [[ -f "$MNT/extlinux/extlinux.conf" ]]; then
+                  sudo sed -i "s|^\([[:space:]]*\)fdt .*|\1fdt ${NEO_DTB_PATH}|" "$MNT/extlinux/extlinux.conf"
+                  if ! grep -q 'blkdevparts=' "$MNT/extlinux/extlinux.conf"; then
+                    sudo sed -i "s|^\([[:space:]]*append \(.*\)\)$|\1 blkdevparts=${BLKDEVPARTS}|" "$MNT/extlinux/extlinux.conf"
+                  fi
+                fi
+                # (5) installer eMMC + catatan
+                sudo cp "${{ github.workspace }}/scripts/install-emmc-gxbb.py" "$MNT/install-emmc-gxbb.py"
+                sudo cp "${{ github.workspace }}/docs/NEO-U1-README.txt" "$MNT/NEO-U1-README.txt"
+                echo "--- uEnv.txt ---"; cat "$MNT/uEnv.txt" | head -5
+                sudo umount "$MNT"; rmdir "$MNT"
+                BOOT_DONE=$((BOOT_DONE+1))
+                ;;
+              ext4)
+                if sudo debugfs -R "ls -p /etc/netplan" "$p" 2>/dev/null | grep -q '00-static-ip.yaml'; then
+                  MNT=$(mktemp -d)
+                  sudo mount "$p" "$MNT"
+                  # netplan DHCP match-all yang ditulis ulang oleh fase rebuild
+                  sudo rm -f "$MNT"/etc/netplan/10-dhcp-all-interfaces.yaml "$MNT"/etc/netplan/10-dhcp-*.yaml
+                  echo "--- netplan ---"; ls -l "$MNT/etc/netplan"
+                  echo "--- static ip ---"; cat "$MNT/etc/netplan/00-static-ip.yaml"
+                  sudo umount "$MNT"; rmdir "$MNT"
+                fi
+                ;;
+            esac
+          done
+          sudo losetup -d "$LOOP"
+          if [[ "$BOOT_DONE" -eq 0 ]]; then
+            echo "::error::partisi boot tidak ditemukan di image"
+            exit 1
+          fi
+          # image hasil rebuild dimiliki root -> ambil alih sebelum redirect gzip
+          sudo chown "$(id -u):$(id -g)" "$IMG"
+          gzip -c /tmp/u1.img > "$IMG"
+          rm -f /tmp/u1.img
+          for SHAF in "$IMG".sha*; do
+            [[ -f "$SHAF" ]] || continue
+            sudo chown "$(id -u):$(id -g)" "$SHAF" 2>/dev/null || true
+            (cd "$(dirname "$IMG")" && sha256sum "$(basename "$IMG")" > "$(basename "$SHAF")")
+          done
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Verify NEO U1 image contents
+        id: verify
+        if: ${{ steps.u1patch.outputs.status == 'success' && !cancelled() }}
+        run: |
+          IMG=$(ls build/output/images/Armbian_*_s905_*.img.gz 2>/dev/null | head -1)
+          [[ -z "$IMG" ]] && IMG=$(ls ${PACKAGED_OUTPUTPATH}/Armbian_*_s905_*.img.gz 2>/dev/null | head -1)
+          if [[ -z "$IMG" ]]; then
+            echo "::error::image s905 tidak ditemukan untuk verifikasi"
+            exit 1
+          fi
+          echo "Verifying [ $IMG ] ..."
+          zcat "$IMG" > /tmp/v.u1.img
+          LOOP=$(sudo losetup -fP --show /tmp/v.u1.img)
+          FAIL=0
+          for p in ${LOOP}p*; do
+            T=$(sudo blkid -o value -s TYPE "$p" 2>/dev/null || true)
+            case "$T" in
+              vfat)
+                MNT=$(mktemp -d); sudo mount "$p" "$MNT"
+                if [[ -e "$MNT/u-boot.ext" ]]; then echo "::error::u-boot.ext masih ada"; FAIL=1; else echo "OK: u-boot.ext tidak ada"; fi
+                grep -q "^FDT=${NEO_DTB_PATH}$" "$MNT/uEnv.txt" && echo "OK: uEnv FDT neo-u1" || { echo "::error::uEnv FDT salah"; FAIL=1; }
+                grep -q 'blkdevparts=mmcblk2:4M(bootloader)' "$MNT/uEnv.txt" && echo "OK: uEnv blkdevparts" || { echo "::error::uEnv blkdevparts hilang"; FAIL=1; }
+                if [[ -f "$MNT/extlinux/extlinux.conf" ]]; then
+                  grep -q "fdt ${NEO_DTB_PATH}" "$MNT/extlinux/extlinux.conf" && echo "OK: extlinux fdt neo-u1" || { echo "::error::extlinux fdt salah"; FAIL=1; }
+                fi
+                [[ -f "$MNT/install-emmc-gxbb.py" ]] && echo "OK: installer ada di /boot" || { echo "::error::installer tidak ada"; FAIL=1; }
+                sudo umount "$MNT"; rmdir "$MNT"
+                ;;
+              ext4)
+                if sudo debugfs -R "ls -p /etc/netplan" "$p" 2>/dev/null | grep -q '00-static-ip.yaml'; then
+                  NP=$(sudo debugfs -R "ls -p /etc/netplan" "$p" 2>/dev/null)
+                  if echo "$NP" | grep -q '10-dhcp-all-interfaces'; then echo "::error::netplan DHCP match-all masih ada"; FAIL=1; else echo "OK: netplan DHCP match-all dibuang"; fi
+                  if sudo debugfs -R "cat /etc/netplan/00-static-ip.yaml" "$p" 2>/dev/null | grep -q "${{ inputs.static_ip }}"; then echo "OK: static IP ter-bake"; else echo "::error::static IP salah"; FAIL=1; fi
+                  if echo "$NP" | grep -q '00-default-use-network-manager'; then echo "OK: default NM netplan masih ada"; fi
+                fi
+                ;;
+            esac
+          done
+          sudo losetup -d "$LOOP" 2>/dev/null || true
+          rm -f /tmp/v.u1.img
+          if [[ "$FAIL" -ne 0 ]]; then
+            echo "status=failed" >> ${GITHUB_OUTPUT}
+            exit 1
+          fi
+          echo "status=success" >> ${GITHUB_OUTPUT}
+
+      - name: Upload NEO U1 image to Release
+        uses: ophub/upload-to-releases@main
+        if: ${{ env.PACKAGED_STATUS == 'success' && steps.verify.outputs.status == 'success' && !cancelled() }}
+        with:
+          tag: ${{ env.build_tag }}
+          artifacts: ${{ env.PACKAGED_OUTPUTPATH }}/*
+          allow_updates: true
+          remove_artifacts: false
+          replaces_artifacts: true
+          make_latest: true
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          body: |
+            ### Armbian — Minix NEO U1 (Amlogic S905 / GXBB)
+            - Release: `${{ inputs.set_release }}` — kernel `${{ inputs.armbian_kernel }}` (${{ inputs.kernel_usage }})
+            - DTB: `meson-gxbb-minix-neo-u1.dtb`
+            - Static IP: `${{ inputs.static_ip }}` via `${{ inputs.gateway_ip }}` (renderer NetworkManager)
+            - `u-boot.ext` dihapus (chainload mainline u-boot hang di BL2 2016)
+            - `blkdevparts` sudah ada di cmdline → partisi eMMC tanpa MBR
+            - Installer eMMC: `/boot/install-emmc-gxbb.py` (dijalankan di box setelah boot dari USB/SD)
+            - Extra packages: `${{ inputs.extra_packages || '-' }}` · Tailscale: `${{ inputs.install_tailscale }}`
+            - Default login: `root` / `1234`
+            ### Cara pakai
+            1. Flash `.img.gz` ke USB/SD (`dd`/BalenaEtcher).
+            2. Colok, nyalakan. Box dapat IP `${{ inputs.static_ip }}`.
+            3. `ssh root@<ip>` → `python3 /boot/install-emmc-gxbb.py` → reboot → cabut USB.
+            ### Peringatan
+            - JANGAN jalankan `armbian-install` di box GXBB ini: MBR menimpa bootloader sektor 0 → brick.
+            - Build: [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
