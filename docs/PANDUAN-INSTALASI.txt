@@ -1,0 +1,583 @@
+================================================================================
+PANDUAN INSTALASI ARMBian KE MINIX NEO U1  (Amlogic S905 / GXBB)
+Alat + Langkah Lengkap, dari Nol sampai Boot dari eMMC
+================================================================================
+
+Image yang dipakai:
+  Armbian_27.02.0_amlogic_s905_trixie_6.12.123_server_2026.12.21.img.gz
+  sha256: 780c1d6b56882b2583c1bf415343db07f76b3f8233bf4da3c1dcaf83627a2ac3
+  ukuran: 688.163.452 byte (656 MiB)
+
+Login box setelah boot:  root / 1234   (WAJIB diganti setelah masuk)
+
+Isi dokumen ini:
+  BAGIAN 1  Daftar alat yang perlu disiapkan
+  BAGIAN 2  Menyiapkan USB TTL (adapter serial) di komputer
+  BAGIAN 3  Menyambung USB TTL ke dalam box
+  BAGIAN 4  Menyiapkan flashdisk (USB stick) berisi image
+  BAGIAN 5  Boot pertama dari flashdisk + pantau lewat serial
+  BAGIAN 6  Instalasi ke eMMC internal
+  BAGIAN 7  Verifikasi setelah instalasi
+  BAGIAN 8  Kalau ada masalah (troubleshooting)
+  BAGIAN 9  Rollback / penyelamatan
+  BAGIAN 10 Ringkasan perintah (cheat sheet)
+  BAGIAN 11 Peringatan penting
+
+
+================================================================================
+BAGIAN 1 - DAFTAR ALAT YANG PERLU DISIAPKAN
+================================================================================
+
+WAJIB
+  1. USB TTL adapter 3.3V, salah satu:
+       - CH340 / CH341   (paling murah, paling banyak dijual, sudah teruji di sini)
+       - CP2102
+       - FT232RL
+     PENTING: pilih yang ada jumper/level 3.3V. JANGAN pakai level 5V.
+     JANGAN pakai kabel "USB to RS232" (9 pin DB9) - tegangannya salah, bisa
+     merusak port serial box.
+
+  2. Kabel jumper female-female (dupont) 3 buah: GND, TX, RX.
+     Biasanya sudah disertakan saat beli adapter. Kalau tidak, beli 10 cm.
+
+  3. Flashdisk / USB stick minimal 8 GB (image 656 MiB + ruang lega).
+     Yang sudah teruji di sesi ini: USB 15,6 GB. Hindari stick murahan tanpa
+     merek - sering gagal tulis.
+
+  4. Komputer (Linux / Windows / macOS) + kabel USB-A.
+     Kalau pakai Linux: butuh akses root/sudo untuk dd dan untuk /dev/ttyUSB0.
+
+  5. Adaptor daya box NEO U1 (5V) + kabel HDMI bila ingin lihat di TV
+     (HDMI tidak wajib; serial sudah cukup).
+
+  6. Multimeter (murah juga cukup). Fungsinya hanya dua:
+       - memastikan pin mana yang GND pada header box
+       - memastikan adaptor benar 3.3V sebelum disambung
+     Tanpa multimeter masih bisa, tapi risikonya lebih tinggi.
+
+OPSIONAL TAPI MEMBANTU
+  - Kabel LAN + router (box pakai IP statis 192.168.4.177/24, jadi butuh
+    jaringan 192.168.4.0/24; kalau router Anda beda subnet, siapkan cara
+    mengubah IP - lihat BAGIAN 8 nomor 7).
+  - Card reader / adaptor microSD kalau mau pakai microSD, bukan flashdisk.
+  - Stiker label untuk menandai stick "NEO U1 - boot".
+
+YANG TIDAK DIPERLUKAN
+  - Tidak perlu membuka casing box.
+  - Tidak perlu USB male-male, tidak perlu kabel OTG.
+  - Tidak perlu tool flash khusus (Amlogic USB Burning Tool TIDAK dipakai).
+  - Tidak perlu menyolder apa pun.
+
+
+================================================================================
+BAGIAN 2 - MENYIAPKAN USB TTL DI KOMPUTER
+================================================================================
+
+LANGKAH 2.1 - Set jumper tegangan ke 3.3V
+  Di badan adapter biasanya ada 3 pin: 5V - 3V3 - VCC, dengan jumper.
+  Geser jumper ke 3.3V (3V3). Kalau tidak ada jumper, umumnya sudah 3.3V -
+  cek tulisan di PCB atau spesifikasi penjual.
+
+LANGKAH 2.2 - Colok adapter ke USB komputer, lalu cek terdeteksi
+
+  Linux:
+      lsusb | grep -i -E 'ch34|cp210|ftdi'
+      # contoh keluaran yang benar:
+      # Bus 001 Device 002: ID 1a86:7523 QinHeng Electronics CH340 serial converter
+
+      dmesg | tail -5
+      # harus muncul: ch341-uart converter now attached to ttyUSB0
+
+      ls -l /dev/ttyUSB0
+      # crw-rw---- 1 root dialout 188, 0 ... /dev/ttyUSB0
+
+  Windows:
+      Buka Device Manager -> Ports (COM & LPT).
+      Akan muncul "USB-SERIAL CH340 (COM3)" (nomornya bisa beda).
+      Kalau ada tanda seru kuning: install driver CH340 dari situs WCH.
+
+  macOS:
+      ls /dev/cu.*        # akan muncul /dev/cu.usbserial-XXXX
+
+LANGKAH 2.3 - Beri izin akses (khusus Linux)
+      sudo usermod -aG dialout $USER
+      # lalu LOGOUT dan LOGIN lagi supaya berlaku
+  Kalau tidak mau logout, jalankan semua perintah serial dengan sudo.
+
+LANGKAH 2.4 - Pasang program terminal serial
+
+  Linux (pilih salah satu):
+      sudo apt install picocom        # paling ringan, disarankan
+      sudo apt install minicom
+      sudo apt install screen
+
+  Windows: PuTTY atau Tera Term (gratis).
+  macOS:   brew install picocom   (atau pakai screen bawaan)
+
+  CATATAN: di mesin yang dipakai menulis panduan ini, picocom/minicom/screen
+  TIDAK terpasang - hanya stty yang ada. Jadi salah satu di atas perlu
+  di-install dulu.
+
+LANGKAH 2.5 - Uji adapter tanpa box (opsional, 30 detik)
+  Sambungkan TX adapter ke RX adapter (loopback), lalu:
+      picocom -b 115200 /dev/ttyUSB0
+  Ketik apa saja - huruf yang diketik akan muncul kembali. Kalau muncul,
+  adapter + kabel + driver sudah benar. Cabut loopback-nya.
+
+
+================================================================================
+BAGIAN 3 - MENYAMBUNG USB TTL KE DALAM BOX
+================================================================================
+
+Box NEO U1 punya header UART 3-4 pin di PCB (biasanya dekat SoC / dekat
+konektor daya). Yang dipakai hanya 3 pin: GND, TX, RX. Pin VCC TIDAK dipakai -
+box diberi daya dari adaptor sendiri.
+
+LANGKAH 3.1 - Cari pin GND dengan multimeter
+  Set multimeter ke mode kontinuitas (bunyi). Tempelkan satu probe ke
+  logam shield USB / bodi konektor HDMI, probe lain ke tiap pin header.
+  Pin yang berbunyi = GND. Tandai.
+  Kalau tidak ada multimeter: GND biasanya pin paling pinggir dan tersambung
+  ke bidang tembaga lebar di PCB.
+
+LANGKAH 3.2 - Sambung kabel (silang!)
+      Adapter GND  --->  Box GND
+      Adapter TX   --->  Box RX
+      Adapter RX   --->  Box TX
+      Adapter VCC  --->  TIDAK DISAMBUNG (biarkan kosong)
+
+  Kesalahan paling umum: TX-TX dan RX-RX (tidak silang) -> layar kosong.
+  Kalau sudah silang tapi tetap kosong, tukar TX dan RX. Tidak akan merusak.
+
+LANGKAH 3.3 - Urutan menyalakan (penting)
+  1. Sambung GND lebih dulu, baru TX dan RX.
+  2. Colok USB TTL ke komputer.
+  3. Buka terminal serial pada 115200 8N1.
+  4. BARU colok adaptor daya box.
+
+LANGKAH 3.4 - Setting terminal serial yang benar
+      Baud rate : 115200
+      Data bits : 8
+      Parity    : None
+      Stop bits : 1
+      Flow ctrl : None
+      (8N1, tanpa handshake)
+
+  Linux dengan picocom:
+      picocom -b 115200 -d 8 -p n -s 1 /dev/ttyUSB0
+  Linux tanpa picocom (pakai stty + cat, seperti yang dipakai di sesi ini):
+      stty -F /dev/ttyUSB0 115200 cs8 -cstopb -parenb -crtscts raw -echo clocal cread
+      cat /dev/ttyUSB0
+  Windows: PuTTY -> Connection type: Serial -> Speed 115200 -> Open.
+
+LANGKAH 3.5 - Keluaran yang benar
+  Nyalakan box. Dalam beberapa detik harus muncul teks BL1/BL2/U-Boot,
+  lalu kernel, lalu prompt login:
+      armbian login:
+  Kalau teks muncul tapi acak/karakter aneh ("garbage"), baud rate salah -
+  pastikan 115200, bukan 9600 (nilai default stty di banyak sistem).
+
+  Mencatat log ke file (sangat membantu saat minta bantuan):
+      picocom -b 115200 /dev/ttyUSB0 --logfile neo-u1-serial.log
+  atau:
+      cat /dev/ttyUSB0 | tee neo-u1-serial.log
+
+
+================================================================================
+BAGIAN 4 - MENYIAPKAN FLASHDISK BERISI IMAGE
+================================================================================
+
+LANGKAH 4.1 - Unduh image dari halaman Release
+  https://github.com/aadeandei-lgtm/minix-neo-u1-firmware/releases/tag/Armbian_NEOU1_trixie_arm64_2026.12
+
+  Ambil HANYA file ini:
+      Armbian_27.02.0_amlogic_s905_trixie_6.12.123_server_2026.12.21.img.gz
+      (688.163.452 byte)
+
+  JANGAN ambil file yang namanya mengandung "Odroidn2" atau "trunk". Itu image
+  dasar untuk build-host, bukan untuk box - tidak akan boot di NEO U1.
+
+LANGKAH 4.2 - Verifikasi unduhan (jangan dilewati)
+
+  Linux:
+      sha256sum Armbian_27.02.0_amlogic_s905_trixie_6.12.123_server_2026.12.21.img.gz
+      # harus sama persis dengan:
+      # 780c1d6b56882b2583c1bf415343db07f76b3f8233bf4da3c1dcaf83627a2ac3
+
+  Windows (PowerShell):
+      Get-FileHash .\Armbian_27.02.0_amlogic_s905_trixie_6.12.123_server_2026.12.21.img.gz -Algorithm SHA256
+
+  Kalau hash beda: file rusak / unduhan terputus. Unduh ulang. Jangan lanjut.
+
+LANGKAH 4.3 - Cari nama device flashdisk (HATI-HATI, ini titik paling berbahaya)
+  Linux:
+      lsblk -o NAME,SIZE,TYPE,MOUNTED,MODEL
+      # contoh: sda   15.6G  disk      USB DISK 3.0
+      #         sda1  ...
+  Tandai nama device-nya (contoh /dev/sda). JANGAN salah pilih - /dev/mmcblk2
+  di komputer lain bisa saja harddisk sistem.
+
+  Windows: buka Disk Management, lihat nomor disk (Disk 1, Disk 2, ...).
+  Gunakan Rufus / balenaEtcher (pilih "Use custom image" -> file .img.gz
+  atau ekstrak dulu .img-nya).
+
+LANGKAH 4.4 - Tulis image ke flashdisk
+
+  Linux (ganti /dev/sdX dengan device Anda):
+      sudo umount /dev/sdX* 2>/dev/null
+
+      gunzip -c Armbian_27.02.0_amlogic_s905_trixie_6.12.123_server_2026.12.21.img.gz \
+        | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
+      sudo sync
+
+  Catatan: dd ke SELURUH device (/dev/sdX), bukan ke partisi (/dev/sdX1).
+  Ini menghapus semua isi stick - pastikan tidak ada data penting.
+
+  Windows: Rufus atau balenaEtcher, pilih device yang benar, lalu Write.
+
+LANGKAH 4.5 - Cek hasil tulis
+  Linux:
+      lsblk -o NAME,SIZE,FSTYPE,LABEL /dev/sdX
+      # harus muncul 2 partisi:
+      #  sdX1  ~511M  vfat   BOOT
+      #  sdX2  ~3G    ext4
+
+  Kalau partisi tidak muncul: cabut-colok ulang stick, atau ulangi Langkah 4.4
+  (kadang stick lambat belum flush).
+
+LANGKAH 4.6 - (Opsional) periksa isi partisi BOOT
+  Kalau ingin yakin sebelum mencolok ke box:
+      sudo mkdir -p /mnt/u1boot && sudo mount /dev/sdX1 /mnt/u1boot
+      cat /mnt/u1boot/uEnv.txt
+      # harus berisi: FDT=/dtb/amlogic/meson-gxbb-minix-neo-u1.dtb
+      # dan APPEND=... blkdevparts=mmcblk2:4M(bootloader),...
+      ls /mnt/u1boot/u-boot.ext
+      # harus "No such file or directory" (file ini sengaja dihapus, kalau ada
+      # box akan hang di "Starting application at 0x01000000")
+      sudo umount /mnt/u1boot
+
+
+================================================================================
+BAGIAN 5 - BOOT PERTAMA DARI FLASHDISK
+================================================================================
+
+LANGKAH 5.1 - Box dalam keadaan mati (adaptor daya dicabut).
+LANGKAH 5.2 - Colok flashdisk ke port USB box (pakai port yang paling dekat
+              dengan konektor daya / port USB 2.0, bukan port OTG).
+LANGKAH 5.3 - Buka terminal serial (BAGIAN 3.4), baru colok adaptor daya.
+LANGKAH 5.4 - Perhatikan log serial. Urutan yang benar kira-kira:
+
+      ... U-Boot 2015.01 ...
+      reading uEnv.txt
+      ... Starting kernel ...
+      [    0.000000] Booting Linux on physical CPU 0x0
+      ...
+      [  OK  ] Reached target Multi-User System.
+      Armbian 27.02.0 trixie ttyAML0
+
+      armbian login:
+
+  Kalau berhenti tepat di "## Starting application at 0x01000000 ..." dan
+  tidak ada byte berikutnya -> u-boot.ext masih ada di stick. Ulangi
+  Langkah 4.6 dan hapus file itu.
+
+LANGKAH 5.5 - Login lewat serial
+      username: root
+      password: 1234
+  (password tidak akan terlihat saat diketik - normal)
+
+LANGKAH 5.6 - Login lewat jaringan (lebih nyaman untuk kerja panjang)
+  Box memakai IP statis 192.168.4.177/24, gateway 192.168.4.1.
+      ping 192.168.4.177
+      ssh root@192.168.4.177
+      # password: 1234
+
+  Kalau ping tidak jawab, lihat BAGIAN 8 nomor 6-7.
+
+LANGKAH 5.7 - Cek dasar sebelum menulis apa pun
+      findmnt -o SOURCE,FSTYPE /        # harus /dev/sda2 atau /dev/sdb2 (dari stick)
+      free -m                           # RAM ~1.7 GB
+      ip -4 addr show                   # IP 192.168.4.177
+      lsblk -o NAME,SIZE,TYPE           # harus terlihat mmcblk2 = eMMC internal
+
+
+================================================================================
+BAGIAN 6 - INSTALASI KE eMMC INTERNAL
+================================================================================
+
+PERINGATAN SEBELUM MULAI
+  - JANGAN jalankan "armbian-install". Perintah itu menulis MBR/GPT di sektor 0
+    dan menimpa bootloader GXBB (BL2/FIP/BL33) -> box mati total (brick).
+  - Isi eMMC mulai 644 MiB ke atas (Android/userdata lama) akan TERTIMPA dan
+    tidak bisa dikembalikan. Installer hanya mem-backup area kritis.
+  - Pastikan listrik stabil. Jangan cabut daya selama proses (~2 menit).
+
+LANGKAH 6.1 - Cek dulu tanpa menulis apa pun (READ-ONLY, aman)
+      python3 /boot/install-emmc-gxbb.py --check
+
+  Yang akan ditampilkan:
+      - CRC env U-Boot sekarang (harus valid)
+      - rencana layout 3 blob di area stage (108 MiB)
+      - blkid partisi rootfs eMMC (mmcblk2p6)
+      - sha256 area kritis (0-4 M dan 36-100 M)
+
+  Baca keluarannya. Kalau ada pesan error soal CRC env, JANGAN lanjut -
+  laporkan isi pesannya.
+
+LANGKAH 6.2 - Jalankan instalasi
+      python3 /boot/install-emmc-gxbb.py --yes
+
+  Yang terjadi (total sekitar 95 detik - 4 menit tergantung kecepatan eMMC):
+      1. tulis zImage + uInitrd + dtb mentah ke area stage 108 MiB
+         (per blok 512 B, dibaca balik dan di-hash)
+      2. mkfs.ext4 pada /dev/mmcblk2p6 (mulai 644 MiB)
+      3. rsync seluruh rootfs dari stick ke eMMC (~2,2 GB)
+      4. patch env U-Boot: variabel start_emmc_autoscript diarahkan ke
+         "mmc read" 3 blob + booti, CRC32 dihitung ulang
+      5. aktifkan armbian-zram-config + armbian-ramlog di rootfs eMMC
+         (unit ini sering datang disabled di rootfs hasil salinan)
+      6. verifikasi ulang: sha256 area kritis 0-4 M dan 36-100 M harus
+         identik dengan sebelum instalasi
+
+  Di akhir harus muncul pesan sukses. Kalau installer berhenti di tengah
+  karena SSH putus: sambung lagi lewat serial, lalu jalankan --check untuk
+  melihat kondisi terakhir sebelum mengulang.
+
+LANGKAH 6.3 - Reboot ke eMMC
+      reboot
+
+  Di serial akan terlihat bukti boot dari eMMC (bukan dari stick):
+      MMC read: dev # 1, block # 221184, count 83537 ... OK
+      MMC read: dev # 1, block # ..., count ... ... OK
+      MMC read: dev # 1, block # ..., count ... ... OK
+      Starting kernel ...
+      EXT4-fs (mmcblk2p6): mounted filesystem ... r/w
+      armbian login:
+
+  CATATAN: langkah 6.3 belum melepas ketergantungan pada stick. Selama
+  uEnv.txt masih ada di stick, box tetap bisa boot dari USB - itu memang
+  disengaja sebagai jalur penyelamat.
+
+LANGKAH 6.4 - Cabut flashdisk, lalu reboot sekali lagi
+      # cabut stick, lalu:
+      reboot
+
+  Kalau box tetap boot sampai "armbian login:" tanpa stick -> instalasi eMMC
+  berhasil sepenuhnya.
+
+  Kalau setelah stick dicabut box tidak mau boot: berarti tahap 6.2 belum
+  menyelesaikan patch env. Pasang kembali stick, jalankan
+  python3 /boot/install-emmc-gxbb.py --check, lalu ulangi --yes.
+
+
+================================================================================
+BAGIAN 7 - VERIFIKASI SETELAH INSTALASI
+================================================================================
+
+Jalankan di box (lewat SSH atau serial). Semua harus sesuai kolom "harus".
+
+  1) Root benar-benar di eMMC
+       findmnt -o SOURCE,FSTYPE /
+       HARUS: /dev/mmcblk2p6   ext4
+       (kalau masih /dev/sda2 -> masih boot dari stick)
+
+  2) Partisi dari cmdline aktif
+       grep -o 'blkdevparts=[^ ]*' /proc/cmdline
+       HARUS: blkdevparts=mmcblk2:4M(bootloader),64M@36M(reserved),...
+
+  3) Partisi eMMC terbentuk (tanpa tabel partisi)
+       lsblk -o NAME,SIZE /dev/mmcblk2
+       HARUS ada p1..p6 dengan ukuran: 4M, 64M, 520M, 8M, 8M, ~13,9G
+
+  4) Swap (zram) hidup - kalau mati box terasa lambat
+       swapon --show
+       HARUS: /dev/zram0  ~1,8G
+       systemctl is-active armbian-zram-config armbian-ramlog
+       HARUS: active active
+
+  5) Tidak ada unit gagal
+       systemctl --failed --no-legend | wc -l
+       HARUS: 0
+
+  6) Suhu & beban wajar
+       cat /sys/class/thermal/thermal_zone0/temp   # dalam mili-°C
+       uptime
+
+  7) Ganti password default
+       passwd
+
+
+================================================================================
+BAGIAN 8 - TROUBLESHOOTING
+================================================================================
+
+1) Terminal serial kosong, tidak ada satu karakter pun
+   Sebab: TX/RX tidak silang, GND tidak tersambung, atau adapter bukan 3.3V.
+   Tindakan: tukar TX dan RX; pastikan GND ke GND; cek /dev/ttyUSB0 ada.
+
+2) Serial menampilkan karakter aneh / acak
+   Sebab: baud rate salah. Nilai default stty sering 9600.
+   Tindakan: set 115200 8N1 tanpa flow control (BAGIAN 3.4).
+
+3) Berhenti di "## Starting application at 0x01000000 ..." lalu diam
+   Sebab: u-boot.ext masih ada di partisi BOOT stick. Di BL2 tahun 2016
+   chainload mainline U-Boot memang hang di titik ini.
+   Tindakan: hapus /u-boot.ext dari partisi BOOT (Langkah 4.6). Image dari
+   Release ini sudah bersih; biasanya ini terjadi kalau memakai stick lama.
+
+4) Kernel jalan tapi berhenti di "Waiting for root device"
+   Sebab: UUID root di uEnv.txt/APPEND tidak cocok dengan isi partisi.
+   Tindakan: dari stick, cek "blkid /dev/mmcblk2p6"; bandingkan dengan
+   root=UUID=... di /boot/uEnv.txt. Kalau beda, tulis ulang stick.
+
+5) Kernel panic "Unable to mount root fs" padahal UUID benar
+   Sebab: driver ext4/mmc di initrd tidak lengkap, atau DTB salah papan.
+   Tindakan: pastikan FDT=/dtb/amlogic/meson-gxbb-minix-neo-u1.dtb
+   (bukan p201, bukan gxm-t95z).
+
+6) Box tidak muncul di jaringan (ping 192.168.4.177 gagal)
+   a. Cek dari serial: "ip -4 addr show" - apakah eth0 dapat 192.168.4.177?
+   b. Kalau eth0 tidak ada: kabel LAN belum masuk, atau port salah.
+   c. Kalau eth0 ada tapi IP beda: netplan DHCP match-all menang.
+      Periksa: ls /etc/netplan/  -> harus ada 00-static-ip.yaml dan
+      TIDAK ada 10-dhcp-all-interfaces.yaml.
+   d. Kalau memang jaringan Anda bukan 192.168.4.0/24, ubah IP dulu lewat
+      serial (lihat nomor 7).
+
+7) Mengubah IP statis (kalau router Anda beda subnet)
+   Lewat serial:
+       nano /etc/netplan/00-static-ip.yaml     # ubah address + gateway
+       sudo netplan apply
+       ip -4 addr show eth0
+   Catatan: image ini dibuat dengan renderer NetworkManager. Kalau
+   "netplan apply" mengeluh, pakai:
+       sudo nmcli con show
+       sudo nmcli con mod <nama> ipv4.addresses 192.168.1.50/24
+       sudo nmcli con up <nama>
+
+8) Installer berhenti: "CRC env tidak valid" / menolak menulis
+   Sebab: format env U-Boot di eMMC tidak roundtrip (mungkin pernah diubah
+   tool lain).
+   Tindakan: JANGAN paksa. Backup dulu 64 KiB area env
+       dd if=/dev/mmcblk2p4 of=/root/env-now.bin bs=64K
+   lalu laporkan; jangan menulis env dengan cara lain.
+
+9) Instalasi selesai tapi box tetap boot dari stick
+   Sebab: env U-Boot belum ter-patch (tahap 4 gagal), atau bootcmd masih
+   memprioritaskan USB.
+   Tindakan: jalankan --check; pastikan baris start_emmc_autoscript muncul
+   dengan 3 perintah mmc read. Ulangi --yes.
+
+10) Setelah install box lambat / terasa berat
+    Sebab umum: zram mati (tidak ada swap) sehingga paging ke eMMC yang
+    memang lambat (~23 MB/s tulis pada chip ini).
+    Tindakan: cek "swapon --show". Kalau kosong:
+        sudo systemctl enable --now armbian-zram-config
+        swapon --show
+
+11) eMMC penuh / tidak bisa resize
+    Root eMMC sekitar 13,9 GiB dan otomatis memakai seluruh sisa ruang.
+    Kalau "df -h /" menunjukkan jauh lebih kecil, jalankan:
+        sudo resize2fs /dev/mmcblk2p6
+
+
+================================================================================
+BAGIAN 9 - ROLLBACK / PENYELAMATAN
+================================================================================
+
+Yang di-backup installer SEBELUM menulis (di /root/emmc-backup/ pada rootfs
+yang sedang jalan):
+
+    head4M.bin                 -> 4 MiB pertama eMMC (BL2/FIP/BL33 + header @AML)
+    reserved64M.bin            -> area 36-100 MiB (EPT Amlogic + DTB cadangan)
+    env_before_emmc_boot.bin   -> 64 KiB env U-Boot asli (628 MiB)
+
+CARA 9.1 - Kembalikan env U-Boot asli (paling sering dibutuhkan)
+    dd if=/root/emmc-backup/env_before_emmc_boot.bin of=/dev/mmcblk2p4 bs=64K conv=fsync
+    sync
+  Setelah ini bootcmd kembali mencari emmc_autoscript berbasis FAT, sehingga
+  box TIDAK boot dari eMMC sampai start_emmc_autoscript dipulihkan.
+
+CARA 9.2 - Boot darurat dari stick
+    Selama partisi BOOT stick masih berisi uEnv.txt yang valid, box selalu bisa
+    dijalankan dari USB. Ini jalur penyelamatan utama: colok stick, nyalakan,
+    login, lalu perbaiki eMMC dari sana.
+
+CARA 9.3 - Kembalikan area bootloader (RISIKO TINGGI - hanya kalau perlu)
+    dd if=/root/emmc-backup/head4M.bin of=/dev/mmcblk2 bs=4M count=1 conv=fsync
+  JANGAN dilakukan tanpa alasan jelas. Kalau bootloader masih sehat, menulis
+  ulang area ini hanya menambah risiko.
+
+YANG TIDAK BISA DIKEMBALIKAN
+    Isi eMMC mulai 644 MiB (Android + userdata lama) sudah tertimpa mkfs.ext4.
+    Tidak ada dump penuh 14,6 GiB. Kalau data itu masih dibutuhkan, ambil
+    dulu sebelum menjalankan installer.
+
+
+================================================================================
+BAGIAN 10 - RINGKASAN PERINTAH (CHEAT SHEET)
+================================================================================
+
+--- Di komputer: cek adapter serial ---
+lsusb | grep -i ch34
+ls -l /dev/ttyUSB0
+
+--- Di komputer: pantau serial box ---
+stty -F /dev/ttyUSB0 115200 cs8 -cstopb -parenb -crtscts raw -echo clocal cread
+cat /dev/ttyUSB0 | tee neo-u1-serial.log
+# atau: picocom -b 115200 /dev/ttyUSB0
+
+--- Di komputer: tulis image ke stick ---
+sha256sum Armbian_27.02.0_amlogic_s905_trixie_6.12.123_server_2026.12.21.img.gz
+lsblk -o NAME,SIZE,TYPE,MOUNTED,MODEL
+gunzip -c Armbian_27.02.0_amlogic_s905_trixie_6.12.123_server_2026.12.21.img.gz \
+  | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
+sudo sync
+
+--- Di box (dari stick): cek lalu install ke eMMC ---
+python3 /boot/install-emmc-gxbb.py --check
+python3 /boot/install-emmc-gxbb.py --yes
+reboot
+
+--- Di box (setelah boot dari eMMC): verifikasi ---
+findmnt -o SOURCE,FSTYPE /
+grep -o 'blkdevparts=[^ ]*' /proc/cmdline
+swapon --show
+systemctl is-active armbian-zram-config armbian-ramlog
+systemctl --failed --no-legend | wc -l
+passwd
+
+
+================================================================================
+BAGIAN 11 - PERINGATAN PENTING
+================================================================================
+
+1. JANGAN pernah menjalankan "armbian-install" di box GXBB ini.
+   Ia menulis MBR/GPT di sektor 0, menimpa BL2/FIP/BL33, dan box menjadi
+   brick total. Satu-satunya jalan keluar saat itu adalah membuka box dan
+   memakai jalur recovery khusus SoC.
+
+2. JANGAN memberi 5V ke header UART. Hanya GND, TX, RX. Level harus 3.3V.
+
+3. JANGAN mencabut daya saat installer menulis eMMC (Langkah 6.2).
+   Tunggu sampai pesan sukses muncul.
+
+4. JANGAN memilih device dd yang salah. Periksa "lsblk" dua kali. Salah
+   device = harddisk komputer Anda terhapus.
+
+5. Data di eMMC mulai 644 MiB akan hilang permanen saat instalasi.
+   Backup dulu kalau masih dibutuhkan.
+
+6. Password default "1234" harus diganti segera setelah instalasi selesai.
+
+7. Semua angka di dokumen ini (ukuran, hash, offset, timing) berasal dari
+   image dan pengujian nyata pada:
+       Armbian 27.02.0 trixie, kernel 6.12.123-ophub
+       Minix NEO U1, Amlogic S905 (GXBB), eMMC 14,6 GiB (AGND3R)
+       USB TTL CH340 (1a86:7523), serial 115200 8N1
+
+================================================================================
+Selesai. Dokumen lain yang terkait:
+  docs/GXBB-EMMC.md      -> alasan teknis (kenapa tanpa MBR, format env, dst.)
+  docs/NEO-U1-README.txt -> versi 6 langkah yang ikut disalin ke /boot di box
+================================================================================
