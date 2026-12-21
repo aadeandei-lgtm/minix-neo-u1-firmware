@@ -231,6 +231,47 @@ jobs:
           # swappiness tinggi: zram = RAM terkompresi (bukan disk)
           [ -f /etc/sysctl.d/99-armbian-zram.conf ] || echo 'vm.swappiness=100' > /etc/sysctl.d/99-armbian-zram.conf
 
+          # --- Responsivitas: floor 1536 MHz + flush dirty lebih cepat ---
+          # Terukur di box NEO U1 (192.168.4.177):
+          #   wake dari idle 0.122 -> 0.065 ms, fork/exec 2.27 -> 2.03 ms/proc.
+          # Governor tetap schedutil (bukan performance) supaya suhu tidak naik terus.
+          cat > /usr/local/sbin/cpu-responsif.sh <<'CPUSCRIPT'
+          #!/bin/sh
+          # Floor 1536 MHz: schedutil boleh turun ke 1.5 GHz tapi tidak ke 100 MHz,
+          # supaya setiap wake tidak menunggu frequency ramping.
+          set -e
+          P=/sys/devices/system/cpu/cpufreq/policy0
+          echo schedutil    > $P/scaling_governor
+          echo 1536000      > $P/scaling_min_freq
+          echo 2016000      > $P/scaling_max_freq
+          [ -w $P/schedutil/rate_limit_us ] && echo 200 > $P/schedutil/rate_limit_us
+          exit 0
+          CPUSCRIPT
+          chmod 755 /usr/local/sbin/cpu-responsif.sh
+
+          cat > /etc/systemd/system/cpu-responsif.service <<'CPUUNIT'
+          [Unit]
+          Description=CPU responsiveness floor (schedutil min 1.5 GHz)
+          After=cpufrequtils.service armbian-tuning-profile.service
+          ConditionPathExists=/sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/sbin/cpu-responsif.sh
+
+          [Install]
+          WantedBy=multi-user.target
+          CPUUNIT
+          mkdir -p /etc/systemd/system/multi-user.target.wants
+          ln -sf /etc/systemd/system/cpu-responsif.service \
+                 /etc/systemd/system/multi-user.target.wants/cpu-responsif.service
+
+          cat > /etc/sysctl.d/99-zzz-responsif.conf <<'CPUSYSCTL'
+          vm.dirty_writeback_centisecs = 600
+          vm.dirty_expire_centisecs = 3000
+          CPUSYSCTL
+
           # --- wpa_supplicant mati (NEO U1 pakai kabel) ---
           rm -f /etc/systemd/system/multi-user.target.wants/wpa_supplicant.service \
                 /lib/systemd/system/multi-user.target.wants/wpa_supplicant.service
