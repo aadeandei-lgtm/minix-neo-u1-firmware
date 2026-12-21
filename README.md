@@ -40,6 +40,13 @@ Asset `trunk_*` (image dasar sebelum rebuild ke board `s905`) bukan untuk di-fla
 Build gagal di step **Verify NEO U1 image contents** berarti image tidak di-upload —
 itu memang gerbangnya, jangan dilewati.
 
+## Panduan lengkap (alat + langkah)
+
+**[`docs/PANDUAN-INSTALASI.txt`](docs/PANDUAN-INSTALASI.txt)** — 11 bagian: daftar alat
+(USB TTL 3.3V CH340/CP2102/FT232, kabel dupont, flashdisk), cara pasang serial ke header
+box, flashing dari Linux/Windows, boot pertama + pantau lewat serial, install ke eMMC,
+verifikasi, troubleshooting, rollback, dan cheat sheet perintah.
+
 ## Flash → install ke eMMC
 
 1. `gunzip -c <asset>.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress`
