@@ -114,9 +114,11 @@ LANGKAH 2.4 - Pasang program terminal serial
   Windows: PuTTY atau Tera Term (gratis).
   macOS:   brew install picocom   (atau pakai screen bawaan)
 
-  CATATAN: di mesin yang dipakai menulis panduan ini, picocom/minicom/screen
-  TIDAK terpasang - hanya stty yang ada. Jadi salah satu di atas perlu
-  di-install dulu.
+  CATATAN: di mesin (host Armbian S905X) tempat panduan ini disusun, picocom
+  SUDAH terpasang dan teruji: picocom v3.1 membuka /dev/ttyUSB0 pada
+  115200 8N1 tanpa error. minicom/screen tidak terpasang - tidak perlu,
+  picocom sudah cukup.
+  Kalau di komputer lain belum ada, install salah satu di atas.
 
 LANGKAH 2.5 - Uji adapter tanpa box (opsional, 30 detik)
   Sambungkan TX adapter ke RX adapter (loopback), lalu:
